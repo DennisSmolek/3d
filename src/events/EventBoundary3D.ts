@@ -522,11 +522,15 @@ export class EventBoundary3D {
       out.normal.set(0, 0, 0);
     }
     out.target = bestNode;
+    out.node = bestSurfaceNode!;
     out.distance = bestDistance;
     return true;
   }
 
-  /** As `Ray#applyMatrix4` into `_scratchLocalRay`, returning the local length of one world unit along the ray */
+  /**
+   * As `Ray#applyMatrix4` into `_scratchLocalRay`, returning the local length of one world unit along the
+   * ray. `toLocalRay` in `raycastMeshes.ts` does the same; keep the two copies in step
+   */
   private _toLocalRay(worldRay: Ray, inverse: Matrix4): number {
     const local = this._scratchLocalRay;
     worldRay.origin.applyAffineMatrix4(inverse, local.origin);

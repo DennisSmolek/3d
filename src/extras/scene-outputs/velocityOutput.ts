@@ -10,7 +10,9 @@ import { velocityBit } from './velocityBit';
  * counts the camera's motion and each mesh's own, {@link BatchedMesh3D} slots included: a car
  * passing a still camera reads its speed, and a cockpit parented to a moving camera reads zero.
  * Skinning and morph targets count too, so a character's swinging arm reads its swing. A mesh reads
- * none of its own motion on its first render in the view.
+ * none of its own motion on its first render in the view. What a {@link DrawPipe} draws with
+ * {@link MaterialSystemGpu#compilePassShader | compilePassShader}, such as {@link GrassPipe}'s grass,
+ * reads the camera's motion alone.
  *
  * `v` runs the way the scene texture's rows do, like the `uv` an `effect(uv)` receives, so
  * `uv - velocity` works on both backends and any target. Which way `v` points on screen varies

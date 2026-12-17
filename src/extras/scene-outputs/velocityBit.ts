@@ -1,16 +1,16 @@
-import { previousModelMatrixBit } from '../../core/shader/bits/previousModelMatrixBit';
+import { previousModelMatrixBit, previousPositionBit } from '../../core/shader/bits/previousModelMatrixBit';
 import type { ShaderBit } from '../../core/shader/ShaderBit';
 
 /**
  * Runs in the vertex `end` slot to read the clip position the draw rasterises. Only WGSL negates `y`, as row 0
  * sits at NDC `y` +1 there and -1 on WebGL; the ±1 clamp keeps a `w` near zero from overflowing `rg16float`.
  * It adds the mesh's move to `worldPosition` rather than transforming `previousPosition` alone, so a still billboard,
- * which rewrites `worldPosition`, reads as still; the material systems declare `previousPosition`
+ * which rewrites `worldPosition`, reads as still
  * @internal
  */
 export const velocityBit: ShaderBit = {
   name: 'velocity',
-  requires: [previousModelMatrixBit],
+  requires: [previousModelMatrixBit, previousPositionBit],
   outputs: {
     velocity: 'vec2<f32>',
   },

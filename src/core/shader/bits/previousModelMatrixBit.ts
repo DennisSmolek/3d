@@ -1,56 +1,45 @@
-import { glTexelAddress } from '../../buffers/dataTextureLayout';
 import type { ShaderBit } from '../ShaderBit';
 
 /**
- * Declares `previousModelMatrix`, batch matrix included, in the vertex `input` slot. WebGL reads `storeTexel` from
- * `instanceFetchMaterialBitGl` in that slot, and the texture `globalBitGl` declares, as these bindings are WebGPU's alone
+ * Declares `previousModelMatrix` as `modelMatrix`, which reads as no motion, for a pipe that keeps no previous
+ * transform. It fills `end`, after the slots where a bit may edit `modelMatrix`. The mesh pipe's
+ * `previousModelMatrixPlugin` swaps it, by name, for a bit that reads the batch store's previous rows
  * @internal
  */
 export const previousModelMatrixBit: ShaderBit = {
   name: 'previousModelMatrix',
-  bindings: {
-    global: {
-      uPreviousRenderableStorage: { type: 'storage<Renderable>', visibility: 'vertex' },
-    },
-  },
   gpu: {
     vertex: {
-      input: /* wgsl */ `
-  let previousModelMatrix = uPreviousRenderableStorage[0].transform * uPreviousRenderableStorage[inst.id].transform;`,
+      end: /* wgsl */ `
+  let previousModelMatrix = modelMatrix;`,
     },
   },
   gl: {
     vertex: {
-      header: /* glsl */ `
-      mat4 fetchPreviousTransform(int texel) {
-        return mat4(
-          uintBitsToFloat(texelFetch(uPreviousMeshStoreTexture, ${glTexelAddress('texel')}, 0)),
-          uintBitsToFloat(texelFetch(uPreviousMeshStoreTexture, ${glTexelAddress('texel + 1')}, 0)),
-          uintBitsToFloat(texelFetch(uPreviousMeshStoreTexture, ${glTexelAddress('texel + 2')}, 0)),
-          uintBitsToFloat(texelFetch(uPreviousMeshStoreTexture, ${glTexelAddress('texel + 3')}, 0)));
-      }
-      `,
-      input: /* glsl */ `
-  mat4 previousModelMatrix = fetchPreviousTransform(0) * fetchPreviousTransform(storeTexel);`,
+      end: /* glsl */ `
+  mat4 previousModelMatrix = modelMatrix;`,
     },
   },
 };
 
 /**
- * Declares `previousPosition`, the local position at the view's previous render. The material systems add it right
- * after the position bit, and the previous-render morph and skinning bits deform it as their twins deform `position`
+ * Declares `previousPosition`, the local position at the view's previous render, as `position`, which reads as no
+ * motion, for a shader that neither morphs nor skins. It fills `end`, after the slots where a bit may move `position`.
+ * In a mesh shader that does either, the mesh pipe's `createPreviousPositionPlugin` swaps it, by name
  * @internal
  */
 export const previousPositionBit: ShaderBit = {
   name: 'previousPosition',
   gpu: {
     vertex: {
-      input: /* wgsl */ `var previousPosition = position;`,
+      end: /* wgsl */ `
+  let previousPosition = position;`,
     },
   },
   gl: {
     vertex: {
-      input: /* glsl */ `vec4 previousPosition = position;`,
+      end: /* glsl */ `
+  vec4 previousPosition = position;`,
     },
   },
 };

@@ -6,6 +6,7 @@ import { RenderPassBit } from '~/core/render-passes/RenderPass';
 import { CubeGeometry } from '~/geometry/CubeGeometry';
 import { FlatMaterial } from '~/materials/flat/FlatMaterial';
 import { Matrix4 } from '~/math/matrix/Matrix4';
+import { gpuCull } from '~/pipes/mesh/cull';
 import { BatchedMesh3D } from '~/scene/BatchedMesh3D';
 import type { CullMode } from '~/scene/View3D';
 import { View3D } from '~/scene/View3D';
@@ -90,6 +91,7 @@ for (const preference of ['webgpu', 'webgl'] as const) {
         });
 
         try {
+          gpuCull.minInstances = 0;
           const churned = build(mode, 0, cube(), cull);
           const referenceCube = cube();
           app.stage.addChild(churned.view3d);
@@ -117,6 +119,7 @@ for (const preference of ['webgpu', 'webgl'] as const) {
           }
           expect(mismatches).toEqual([]);
         } finally {
+          delete gpuCull.minInstances;
           app.destroy();
           reference.destroy();
         }

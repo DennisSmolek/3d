@@ -1,24 +1,23 @@
 import { RendererType } from 'pixi.js';
 import type { Texture } from 'pixi.js';
 
-import type { Mesh3DBatch } from '../../core/batcher/Mesh3DBatch';
-import type { Mesh3DData, MeshPassCache } from '../../core/batcher/Mesh3DData';
-import { MESH3D_LANE_VISIBILITY } from '../../core/buffers/Mesh3DDataStoreBuffer';
-import { resolveCullProducer, transformFrustumToBatch } from '../../core/cull';
-import type { ShadowDataGpu } from '../../core/gpu/ShadowRenderPassGpu';
+import { DrawModeBit } from '../../core/DrawPipe';
+import type { PipeDrawOptions } from '../../core/DrawPipe';
 import type { GraphRenderPass } from '../../core/render-graph/GraphRenderPass';
 import type { ResourceAccess } from '../../core/render-graph/PassBuilder';
 import type { RenderGraph } from '../../core/render-graph/RenderGraph';
 import type { ResourceHandle, ResourceKind } from '../../core/render-graph/ResourceHandle';
-import type { CullResult } from '../../core/render-passes/CullResult';
-import type { CullResults } from '../../core/render-passes/CullResults';
-import type { DrawList } from '../../core/render-passes/DrawList';
-import { cachesDrawWork } from '../../core/render-passes/RenderForwardDescriptor';
-import type { RenderForwardDescriptor } from '../../core/render-passes/RenderForwardDescriptor';
 import { RenderPassBit } from '../../core/render-passes/RenderPass';
 import type { RenderPass } from '../../core/render-passes/RenderPass';
 import { cascadeCountFor, castsShadowThisFrame, updateRateFor } from '../../core/render-passes/shadow/shadowPassUtils';
 import type { Geometry3D } from '../../geometry/Geometry3D';
+import type { Mesh3DBatch } from '../../pipes/mesh/batch/Mesh3DBatch';
+import type { Mesh3DData, MeshPassCache } from '../../pipes/mesh/batch/Mesh3DData';
+import { resolveCullProducer, transformFrustumToBatch } from '../../pipes/mesh/cull';
+import type { DrawList } from '../../pipes/mesh/draw/DrawList';
+import type { CullResult } from '../../pipes/mesh/gpu/CullResult';
+import type { MeshAdaptorGpu } from '../../pipes/mesh/gpu/MeshAdaptorGpu';
+import { MESH3D_LANE_VISIBILITY } from '../../pipes/mesh/stores/Mesh3DDataStoreBuffer';
 import type { Light } from '../../scene/lights/Light';
 import type { View3D } from '../../scene/View3D';
 
@@ -27,14 +26,14 @@ import type { View3D } from '../../scene/View3D';
  * @category extras:debug
  * @advanced
  */
-export const GRAPH_DEBUG_SNAPSHOT_VERSION = 4;
+export const GRAPH_DEBUG_SNAPSHOT_VERSION = 5;
 
 /**
- * Kind of scene pass: a forward pass that draws meshes, or the shadow pass
+ * Kind of scene pass: a shaded pass that draws meshes, or the shadow pass
  * @category extras:debug
  * @advanced
  */
-export type GraphDebugScenePassKind = 'forward' | 'shadow';
+export type GraphDebugScenePassKind = 'shaded' | 'shadow';
 
 /**
  * One resource access declared by a graph pass
@@ -287,8 +286,8 @@ export interface GraphDebugDrawBuildSnapshot {
  * - `'draws-rebuilt'`: the pass rebuilt its draw commands.
  * - `'bundle-only-change'`: the draws weren't rebuilt, but a resource the bundle baked changed, such as
  *   the environment map, the shadow map or a texture the pass samples.
- * - `'counts-changed'`: hiding or showing a mesh changed an instance count the bundle baked in. Only
- *   a batch with `cull: 'off'` drawn with direct draws, as on Safari and iOS, bakes its counts.
+ * - `'counts-changed'`: an instance count the bundle baked in changed, from hiding or showing a mesh or
+ *   from the frustum cull. Only a batch drawn with direct draws, as on Safari and iOS, bakes its counts.
  * @category extras:debug
  * @advanced
  */
@@ -320,8 +319,7 @@ export interface GraphDebugBundleSnapshot {
    *   has drawn again.
    * - `'first-capture'`: no previous capture to compare with.
    * - `'not-used'`: the pass keeps no bundle for the batch: on WebGL, with `cache: 'never'` (the
-   *   default for a distance sort), for a frustum-culled batch drawn with direct draws, and in a
-   *   shadow pass where no visible shadow-casting light holds one.
+   *   default for a distance sort), and in a shadow pass where no visible shadow-casting light holds one.
    */
   status: 'first-capture' | 'invalidated' | 'not-used' | 'recorded' | 'reused';
   /** Bundle cache revision requested by the renderer; null when the status is `'not-used'` */
@@ -365,7 +363,7 @@ export interface GraphDebugDrawSnapshot {
   /**
    * How the command binds materials: `'direct'` binds one material's own group, `'merged'` one
    * group for every material of a texture set, each instance reading its own row, and
-   * `'no-material'` none, for a pass with a shader of its own
+   * `'no-material'` none, for a draw whose shader reads no material
    */
   form: 'direct' | 'merged' | 'no-material';
   /** Indices drawn per instance */
@@ -378,7 +376,11 @@ export interface GraphDebugDrawSnapshot {
   firstInstance: number;
   /** Original instances assigned to this command by the batcher */
   sourceInstanceCount: number;
-  /** Surviving instances when CPU-visible; null when the count only exists in a GPU-written buffer */
+  /**
+   * Surviving instances when CPU-visible; null when the count only exists in a GPU-written buffer
+   *
+   * In a shadow pass with several lights or cascades, it's the count of the last cascade culled this frame.
+   */
   drawnInstanceCount: number | null;
   /**
    * How `drawnInstanceCount` was obtained: an exact CPU count, a CPU rerun of the GPU cull, or not at
@@ -467,7 +469,10 @@ export interface GraphDebugSummarySnapshot {
   materialCount: number;
   /** Distinct textures captured this frame */
   textureCount: number;
-  /** Draw commands across active scene passes, each counted once however often its pass replays it */
+  /**
+   * Draw commands across active scene passes, each counted once however often its pass replays it, plus the draw
+   * calls of the view's other pipes, such as a `GrassPipe`
+   */
   drawCallCount: number;
   /** Batcher-assigned instances summed across batches */
   sourceInstanceCount: number;
@@ -628,7 +633,7 @@ export function captureGraphDebugSnapshot(graph: RenderGraph): GraphDebugGraphSn
 }
 
 function sceneWorkloadKind(pass: GraphRenderPass): GraphDebugScenePassKind | null {
-  if (forwardConfig(pass)) return 'forward';
+  if (shadedDrawOptions(pass)) return 'shaded';
   if (pass.bit === RenderPassBit.SHADOW) return 'shadow';
   return null;
 }
@@ -657,8 +662,9 @@ function captureViewDebugSnapshot(
     if (pass.bit !== undefined && activePassNames.has(pass.name)) passesByBit.set(pass.bit, pass);
   }
 
-  for (let batchIndex = 0; batchIndex < view._meshBatches.length; batchIndex++) {
-    const batch = view._meshBatches[batchIndex];
+  const meshBatches = view._meshPipe.batches;
+  for (let batchIndex = 0; batchIndex < meshBatches.length; batchIndex++) {
+    const batch = meshBatches[batchIndex];
     const activeMeshIds = new Set<number>();
     const geometryIds = new Set<number>();
     const materialIds = new Set<number>();
@@ -732,6 +738,9 @@ function captureViewDebugSnapshot(
   summary.materialCount = materials.size;
   summary.textureCount = textures.size;
 
+  const pipes = view._pipes;
+  for (let i = 0; i < pipes.length; i++) summary.drawCallCount += pipes[i].drawCallCount?.() ?? 0;
+
   return {
     snapshot: {
       version: GRAPH_DEBUG_SNAPSHOT_VERSION,
@@ -769,18 +778,21 @@ function captureBatchPass(
     bodyCount < passData.commandList.count ? passData.drawData.drawCalls[bodyCount * 5 + 4] : drawn.length;
   const tailMeshIds = drawn.slice(tailStart).flatMap((mesh) => (mesh ? [mesh.uid] : []));
 
-  const result = cullResultFor(pass, batch);
-  const args = result ? result.indirectDrawData.drawCalls : passData.drawData.drawCalls;
   const webGpu = pass.pipe.renderer.type === RendererType.WEBGPU;
-  const forward = forwardConfig(pass);
+  const meshAdaptor = webGpu ? (view._meshPipe.adaptor as MeshAdaptorGpu | null) : null;
+  const shaded = shadedDrawOptions(pass);
+  const result =
+    (shaded && meshAdaptor?.cullResultFor(shaded.passUid, batch)) ??
+    (meshAdaptor && bit === RenderPassBit.SHADOW ? lastCulledShadowResult(meshAdaptor, view.lights, batch) : undefined);
+  const args = result ? result.indirectDrawData.drawCalls : passData.drawData.drawCalls;
   let lastBundleDirtyId: number | null = null;
   let scheduledBundleDirtyId: number | null = null;
   let lastBundleCountsDirtyId: number | null = null;
   if (webGpu && bit === RenderPassBit.SHADOW) {
-    lastBundleDirtyId = shadowBundleWatermark(view.lights, batch, passData, true);
-    scheduledBundleDirtyId = shadowBundleWatermark(view.lights, batch, passData, false);
-    lastBundleCountsDirtyId = shadowBundleCountsDirtyId(view.lights, batch);
-  } else if (webGpu && forward && cachesDrawWork(forward) && !(result?.direct && batch.cull !== 'off')) {
+    lastBundleDirtyId = meshAdaptor && shadowBundleWatermark(meshAdaptor, view.lights, batch, passData, true);
+    scheduledBundleDirtyId = meshAdaptor && shadowBundleWatermark(meshAdaptor, view.lights, batch, passData, false);
+    lastBundleCountsDirtyId = meshAdaptor && shadowBundleCountsDirtyId(meshAdaptor, view.lights, batch);
+  } else if (webGpu && shaded?.cacheable) {
     lastBundleDirtyId = result?.lastBundleDirtyId ?? -1;
     scheduledBundleDirtyId = lastBundleDirtyId;
     if (result?.direct) lastBundleCountsDirtyId = result.lastBundleCountsDirtyId;
@@ -791,7 +803,7 @@ function captureBatchPass(
     commandListDirtyId: passData.commandList.dirtyId,
     rangesDirtyId: passData.rangesDirtyId,
     bufferVersion: batch.storeBuffer.bufferVersion,
-    alwaysRebuild: passAlwaysRebuilds(forward),
+    alwaysRebuild: passAlwaysRebuilds(shaded),
     usesBundle,
     bundleDirtyId: usesBundle ? passData.gpuData.bundleDirtyId : null,
     lastBundleDirtyId,
@@ -805,9 +817,9 @@ function captureBatchPass(
   const previousState = previous.get(key);
   const drawBuild = compareDrawBuildState(previousState, state);
   const bundle = compareBundleState(previousState, state, drawBuild);
-  const producer = resolveCullProducer(batch.cull, webGpu && forward?.sort !== 'distance' && !result?.direct);
+  const producer = resolveCullProducer(batch, webGpu && shaded?.sort !== 'distance' && !result?.direct);
   let mirroredDrawCounts: Uint32Array | null = null;
-  if (producer === 'gpu' && forward) {
+  if (producer === 'gpu' && shaded) {
     mirroredDrawCounts = mirrorCullDrawCounts(passData, batch, drawn, view.camera.cullFrustum.planesData);
   } else if (producer === 'off' && webGpu) {
     mirroredDrawCounts = mirrorCullDrawCounts(passData, batch, drawn, null);
@@ -836,17 +848,27 @@ function captureBatchPass(
   };
 }
 
-/** Mirror of `ForwardRenderPass.cullResults` */
-interface CullingPass {
-  cullResults?: CullResults;
-}
-
 /**
- * The pass's cull result for `batch`; none on WebGL, which culls the draw list's args in place, or
- * in the shadow pass, whose results live on each light
+ * The result of the last cascade drawn this frame, to match WebGL, whose draws rewrite the counts in place so they
+ * end the frame as that cascade's
  */
-function cullResultFor(pass: GraphRenderPass, batch: Mesh3DBatch): CullResult | undefined {
-  return (pass as CullingPass).cullResults?.get(batch);
+function lastCulledShadowResult(
+  meshAdaptor: MeshAdaptorGpu,
+  lights: readonly Light[],
+  batch: Mesh3DBatch,
+): CullResult | undefined {
+  let last: CullResult | undefined;
+  for (let i = 0; i < lights.length; i++) {
+    const light = lights[i];
+    if (!castsShadowThisFrame(light)) continue;
+    const cascades = light._gpuShadowData!.cascades;
+    const cascadeCount = cascadeCountFor(light);
+    for (let c = 0; c < cascadeCount; c++) {
+      const slot = cascades?.[c];
+      if (slot?.needsRender) last = meshAdaptor.cullResultFor(slot.uid, batch);
+    }
+  }
+  return last;
 }
 
 /**
@@ -854,6 +876,7 @@ function cullResultFor(pass: GraphRenderPass, batch: Mesh3DBatch): CullResult | 
  * re-records them; `null` when no counted cascade has a result for `batch`
  */
 function shadowBundleWatermark(
+  meshAdaptor: MeshAdaptorGpu,
   lights: readonly Light[],
   batch: Mesh3DBatch,
   list: DrawList,
@@ -863,13 +886,14 @@ function shadowBundleWatermark(
   let watermark: number | null = null;
   for (let i = 0; i < lights.length; i++) {
     const light = lights[i];
-    const data: ShadowDataGpu | null = light._gpuShadowData;
-    if (!data?.cullResults || !castsShadowThisFrame(light)) continue;
+    if (!castsShadowThisFrame(light)) continue;
+    const cascades = light._gpuShadowData!.cascades;
     const cascadeCount = cascadeCountFor(light);
     for (let c = 0; c < cascadeCount; c++) {
-      const result = data.cullResults.get(batch, c);
-      if (!result || (result.direct && batch.cull !== 'off')) continue;
-      if (!includeWaiting && !data.cascades?.[c]?.needsRender && updateRateFor(light.shadow.update, c) === 0) {
+      const slot = cascades?.[c];
+      const result = slot && meshAdaptor.cullResultFor(slot.uid, batch);
+      if (!result) continue;
+      if (!includeWaiting && !slot.needsRender && updateRateFor(light.shadow.update, c) === 0) {
         continue;
       }
       const recorded = result.lastCommandListDirtyId === commandListDirtyId ? result.lastBundleDirtyId : -1;
@@ -883,16 +907,20 @@ function shadowBundleWatermark(
  * Sum of `lastBundleCountsDirtyId` over every shadow light's cascades for `batch`, casting this frame
  * or not, so hiding or showing a light leaves the sum alone
  */
-function shadowBundleCountsDirtyId(lights: readonly Light[], batch: Mesh3DBatch): number | null {
-  if (batch.cull !== 'off') return null;
+function shadowBundleCountsDirtyId(
+  meshAdaptor: MeshAdaptorGpu,
+  lights: readonly Light[],
+  batch: Mesh3DBatch,
+): number | null {
   let sum: number | null = null;
   for (let i = 0; i < lights.length; i++) {
     const light = lights[i];
-    const data: ShadowDataGpu | null = light._gpuShadowData;
-    if (!data?.cullResults) continue;
+    const cascades = light._gpuShadowData?.cascades;
+    if (!cascades) continue;
     const cascadeCount = cascadeCountFor(light);
     for (let c = 0; c < cascadeCount; c++) {
-      const result = data.cullResults.get(batch, c);
+      const slot = cascades[c];
+      const result = slot && meshAdaptor.cullResultFor(slot.uid, batch);
       if (result?.direct) sum = (sum ?? 0) + result.lastBundleCountsDirtyId;
     }
   }
@@ -977,7 +1005,7 @@ function captureDraws(
 }
 
 /**
- * Counts each command's survivors as `produceCpuCompaction` in `core/gpu/cull.ts` would; a WebGPU
+ * Counts each command's survivors as `produceCpuCompaction` in `pipes/mesh/gpu/cull.ts` would; a WebGPU
  * `'off'` list needs it too, since the args the snapshot reads may hold its uncompacted counts
  */
 function mirrorCullDrawCounts(
@@ -1235,16 +1263,18 @@ function compareBundleState(
   return { ...base, status: 'reused', causes: [] };
 }
 
-function forwardConfig(pass: GraphRenderPass): RenderForwardDescriptor | undefined {
-  return (pass as unknown as { _forward?: RenderForwardDescriptor })._forward;
+/** A shaded pass's draw options; a shadow pass keeps some too, with the `DEPTH` mode */
+function shadedDrawOptions(pass: GraphRenderPass): PipeDrawOptions | undefined {
+  const options = (pass as unknown as { _drawOptions?: PipeDrawOptions })._drawOptions;
+  return options?.mode === DrawModeBit.SHADED ? options : undefined;
 }
 
 /**
  * Whether the pass rebuilds every frame; a distance-sorted pass doesn't cache either, but replays
  * its commands while its order holds
  */
-function passAlwaysRebuilds(forward: RenderForwardDescriptor | undefined): boolean {
-  return forward !== undefined && forward.sort === 'key' && !cachesDrawWork(forward);
+function passAlwaysRebuilds(shaded: PipeDrawOptions | undefined): boolean {
+  return shaded !== undefined && shaded.sort === 'key' && !shaded.cacheable;
 }
 
 function textureId(texture: Texture): number {

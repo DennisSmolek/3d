@@ -1,12 +1,12 @@
 import { getApp, renderFrame } from '@test-utils';
 import { describe, expect, it } from 'vitest';
 
-import { MERGE_THRESHOLD } from '~/core/batcher/batchConstants';
 import { RenderPassBit } from '~/core/render-passes/RenderPass';
 import type { ShaderBit } from '~/core/shader/ShaderBit';
 import { CubeGeometry } from '~/geometry/CubeGeometry';
 import { FlatMaterial } from '~/materials/flat/FlatMaterial';
 import { Matrix4 } from '~/math/matrix/Matrix4';
+import { MERGE_THRESHOLD } from '~/pipes/mesh/batch/batchConstants';
 import { BatchedMesh3D } from '~/scene/BatchedMesh3D';
 import { Mesh3D } from '~/scene/Mesh3D';
 import { View3D } from '~/scene/View3D';
@@ -57,7 +57,7 @@ for (const preference of ['webgpu', 'webgl'] as const) {
 
     for (const shared of [true, false]) {
       const count = shared ? 4 : MERGE_THRESHOLD + 2;
-      const materials = shared ? 'one shared material' : 'a material each, drawn merged on WebGPU';
+      const materials = shared ? 'one shared material' : 'a material each, drawn merged';
 
       it(`reads each mesh's own meshIndex, the same every frame, with ${materials}`, async () => {
         const app = await getApp({ id: `mesh-index-${shared}-${preference}`, appOptions });
@@ -85,7 +85,7 @@ for (const preference of ['webgpu', 'webgl'] as const) {
           expect(Math.min(...numbers)).toBeGreaterThanOrEqual(0);
           expect(first, 'the shader reads the number the mesh reports').toEqual(numbers);
           expect(
-            view3d._sceneBatch.drawLists[RenderPassBit.OPAQUE].commandList.count,
+            view3d._meshPipe.sceneBatch.drawLists[RenderPassBit.OPAQUE].commandList.count,
             'the meshes draw as one command, instanced or merged',
           ).toBe(1);
 

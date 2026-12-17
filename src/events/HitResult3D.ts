@@ -113,16 +113,18 @@ export interface IHitVolume3D {
  *
  * - `'box'`: the node's bounding box.
  * - `'geometry'`: every triangle of the node's own geometry, as stored: skinning and morph targets
- *   don't move it. Hits carry a normal and UV, but every triangle is tested once the ray reaches
- *   the bounding box.
+ *   don't move it. Hits carry a normal and UV. A geometry of 64 triangles or more builds its
+ *   {@link Geometry3D#bvh | bvh} the first time a ray reaches its bounding box, and later picks reuse
+ *   it; a smaller or {@link Geometry3DOptions#dynamic | dynamic} one tests every triangle once the
+ *   ray reaches the bounding box.
  *
  * An instance gives a shape the node can't work out, in the node's local space:
  *
  * - {@link Box}: an axis-aligned box.
- * - {@link Sphere}: an analytic sphere. A {@link SphereGeometry} works too, but tests every
+ * - {@link Sphere}: an analytic sphere. A {@link SphereGeometry} works too, but is tested per
  *   triangle.
- * - {@link Geometry3D}: a mesh tested per triangle, typically a simpler stand-in for a detailed
- *   model.
+ * - {@link Geometry3D}: a mesh tested per triangle as `'geometry'` is, typically a simpler stand-in
+ *   for a detailed model.
  * - {@link IHitVolume3D}: a shape of your own, such as a physics collider.
  * @example
  * ```ts
@@ -144,9 +146,14 @@ export interface IHitVolume3D {
  * - On a `Mesh3D`, `'box'` and `'geometry'` keep reading the mesh's current geometry, even after a
  *   swap. On a plain `Container3D`, `'box'` measures the subtree once, when set, and unlike
  *   `getLocalBounds()` it includes hidden descendants.
- * - Per-triangle tests need `'triangle-list'` topology and float32 positions. Line, strip and
- *   point geometry, quantised positions (KHR_mesh_quantization), and interleaved geometry
- *   (`interleave: true`) never hit; use `'box'` or a stand-in geometry for those.
+ * - Where per-triangle tests use a {@link Geometry3D#bvh | bvh}, as the `'geometry'` bullet
+ *   describes, an edit made in place to the geometry's arrays shows only after
+ *   {@link Geometry3D#unload | unload}.
+ * - Per-triangle tests need `'triangle-list'` topology and float32 positions packed vertex after
+ *   vertex from the start of their buffer. In an {@link Geometry3DOptions#attributes | attributes}
+ *   entry, that's a `stride` of 12 and an `offset` of 0. Line, strip and point geometry, quantised
+ *   positions (KHR_mesh_quantization), and positions mixed with other data (`interleave: true`)
+ *   never hit; use `'box'` or a stand-in geometry for those.
  * - `'geometry'` on a plain `Container3D` warns and is ignored, since it has no geometry.
  * @see {@link View3D#raycast} For querying a hit directly rather than through events
  * @category events
@@ -237,8 +244,8 @@ export function createHitResult3D(): HitResult3D {
 }
 
 /**
- * A hit in world space: what {@link View3D#raycast} returns, and what every 3D pointer event
- * carries as {@link Event3DFields#hit3D | hit3D}
+ * A hit in world space: what {@link View3D#raycast} returns, what {@link View3D#raycastAll} writes,
+ * and what every 3D pointer event carries as {@link Event3DFields#hit3D | hit3D}
  * @example
  * ```ts
  * const hit = view3d.raycast(event.global);
@@ -261,7 +268,9 @@ export interface RaycastHit3D {
    * The node the hit is reported to
    *
    * That is the node the ray struck, or its nearest interactive ancestor when the struck node
-   * isn't interactive (`'auto'` or `'passive'`). The other fields still describe the struck node.
+   * isn't interactive (`'auto'` or `'passive'`). The other fields still describe the struck node,
+   * {@link RaycastHit3D#node | node}. {@link View3D#raycastAll} sends no events, so it sets
+   * `target` to `node`.
    * @example
    * ```ts
    * const hit = view3d.raycast(e.global);
@@ -269,6 +278,21 @@ export interface RaycastHit3D {
    * ```
    */
   target: Container3D;
+  /**
+   * The node the ray struck, whatever its `eventMode`
+   *
+   * It differs from {@link RaycastHit3D#target | target} when the struck node isn't interactive,
+   * such as one mesh of a model whose root takes the events.
+   * @example
+   * ```ts
+   * // The model's root takes the click; the mesh under the pointer is the part to highlight.
+   * model.eventMode = 'static';
+   * model.on('pointertap', (e) => {
+   *   if (e.hit3D) highlight(e.hit3D.node);
+   * });
+   * ```
+   */
+  node: Container3D;
   /**
    * Hit point, in world space
    * @example
@@ -291,9 +315,10 @@ export interface RaycastHit3D {
    */
   localPoint: Vector3;
   /**
-   * Distance from the camera to the hit along the ray, in world units
+   * Distance along the ray from its origin to the hit, in world units
    *
-   * For an orthographic camera it is measured from the camera plane.
+   * {@link View3D#raycast} and pointer events cast from the camera, or from the camera's plane for
+   * an orthographic camera.
    * @example
    * ```ts
    * if (hit && hit.distance < reach) pickUp(hit.target);
@@ -332,7 +357,7 @@ export interface RaycastHit3D {
 /**
  * Creates an empty {@link RaycastHit3D}, for {@link View3D#raycast} to fill again and again
  *
- * `target` is unset until a raycast hits, so read it only after one returns the hit.
+ * `target` and `node` are unset until a raycast hits, so read them only after one returns the hit.
  * @returns The new hit
  * @example
  * ```ts
@@ -347,6 +372,7 @@ export interface RaycastHit3D {
 export function createRaycastHit3D(): RaycastHit3D {
   return {
     target: null!,
+    node: null!,
     point: new Vector3(),
     localPoint: new Vector3(),
     normal: new Vector3(),
@@ -359,6 +385,7 @@ export function createRaycastHit3D(): RaycastHit3D {
 /** @internal */
 export function copyRaycastHit3D(from: RaycastHit3D, to: RaycastHit3D): void {
   to.target = from.target;
+  to.node = from.node;
   to.point.copyFrom(from.point);
   to.localPoint.copyFrom(from.localPoint);
   to.normal.copyFrom(from.normal);

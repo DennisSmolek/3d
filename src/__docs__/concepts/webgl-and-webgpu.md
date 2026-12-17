@@ -12,7 +12,7 @@ PixiJS 3D draws with whichever GPU renderer PixiJS starts, WebGPU or WebGL2. Sce
 
 Ask for WebGPU with PixiJS's `preference` option. PixiJS starts WebGPU where the browser has it and falls back to WebGL2 where it doesn't. If you leave `preference` out, PixiJS tries WebGL2 first, even in a browser that has WebGPU.
 
-On WebGPU, PixiJS 3D needs a GPU with the `'indirect-first-instance'` feature. On a GPU without it, `app.init` throws instead of falling back to WebGL2. To fall back on those GPUs too, check for the feature before you start:
+On WebGPU, PixiJS 3D draws meshes with the GPU's `'indirect-first-instance'` feature. On a GPU without it, a view throws when it first draws a mesh, instead of falling back to WebGL2. To fall back on those GPUs too, check for the feature before you start:
 
 ```ts
 import { Application, RendererType } from 'pixi.js';
@@ -45,7 +45,7 @@ These are the differences you're most likely to meet:
 
 Culling skips meshes outside the camera's frustum, the volume of space the camera sees, so the GPU never draws them. The view's {@link View3D#cull | cull} mode is `'gpu'` by default. In that mode, where the test runs depends on the renderer and the browser:
 
-- **WebGPU** tests the meshes in a compute shader, a GPU program that calculates rather than draws.
+- **WebGPU** tests the meshes in a compute shader, a GPU program that calculates rather than draws. A view of a few dozen meshes, or a {@link BatchedMesh3D} of a few dozen slots, tests them on the CPU instead, which costs less than starting the compute shader.
 - **WebGPU in Safari, and in any browser on an iPhone or iPad,** tests them on the CPU instead. That holds for a typical scene, and even for a {@link BatchedMesh3D} of ten thousand trees whose {@link BatchedMesh3D#cull | cull} is `'gpu'`. There, only a far larger batch culls in the compute shader.
 - **WebGL2** has no compute shaders, so it tests on the CPU in `'gpu'` mode, the same as in `'cpu'` mode.
 - **Blended meshes**, whose material has an {@link BaseMaterial3D#alphaMode | alphaMode} of `'blend'`, are tested on the CPU on both renderers.

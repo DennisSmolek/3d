@@ -3,18 +3,21 @@ import { RenderTexture } from 'pixi.js';
 import type { Application, Renderer, Shader, Texture, WebGLRenderer, WebGPURenderer } from 'pixi.js';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { MERGE_THRESHOLD } from '~/core/batcher/batchConstants';
 import type { DataStoreBuffer } from '~/core/buffers/DataStoreBuffer';
+import type { DrawPipe } from '~/core/DrawPipe';
 import type { PassBuilder } from '~/core/render-graph/PassBuilder';
 import type { RenderGraph } from '~/core/render-graph/RenderGraph';
 import type { ColorHandle } from '~/core/render-graph/ResourceHandle';
 import { RenderPassBit } from '~/core/render-passes/RenderPass';
 import type { RenderSession } from '~/core/render-passes/RenderSession';
+import type { ShaderBit } from '~/core/shader/ShaderBit';
+import { GrassPipe } from '~/extras/grass/GrassPipe';
 import { velocityOutput } from '~/extras/scene-outputs/velocityOutput';
 import { PlaneGeometry } from '~/geometry/PlaneGeometry';
 import { FlatMaterial } from '~/materials/flat/FlatMaterial';
 import { Material3D } from '~/materials/pbr/Material3D';
 import { Matrix4 } from '~/math/matrix/Matrix4';
+import { MERGE_THRESHOLD } from '~/pipes/mesh/batch/batchConstants';
 import { FullscreenPass } from '~/post-processing/effects/FullscreenPass';
 import { Pass3D } from '~/post-processing/Pass3D';
 import type { PassContext } from '~/post-processing/Pass3D';
@@ -248,6 +251,12 @@ function plane(width: number, height: number, alphaMode: 'opaque' | 'blend' = 'o
   });
 }
 
+const liftBit: ShaderBit = {
+  name: 'velocityOutputLift',
+  gpu: { vertex: { beforeTransform: 'modelMatrix[3].y += 2.5;' } },
+  gl: { vertex: { beforeTransform: 'modelMatrix[3].y += 2.5;' } },
+};
+
 function shaderOutputs(app: Application<Renderer>, shader: Shader): number | null {
   return app.renderer.name === 'webgpu' ? shader.gpuProgram.fragmentOutputMask : shader.glProgram.fragmentOutputMask;
 }
@@ -261,7 +270,13 @@ for (const preference of ['webgpu', 'webgl'] as const) {
     let app: Application<Renderer>;
     let view3d: View3D;
 
-    async function setup(id: string, passes: Pass3D[], width = SIZE, height = SIZE): Promise<void> {
+    async function setup(
+      id: string,
+      passes: Pass3D[],
+      width = SIZE,
+      height = SIZE,
+      pipes: DrawPipe[] = [],
+    ): Promise<void> {
       app = await getApp<Renderer>({
         id: `velocity-${id}-${preference}`,
         appOptions: {
@@ -274,7 +289,7 @@ for (const preference of ['webgpu', 'webgl'] as const) {
         },
       });
       expect(app.renderer.name).toBe(preference);
-      view3d = new View3D({ toneMapping: 'none', width, height, passes });
+      view3d = new View3D({ toneMapping: 'none', width, height, passes, pipes });
       app.stage.addChild(view3d);
     }
 
@@ -455,7 +470,7 @@ for (const preference of ['webgpu', 'webgl'] as const) {
       await renderFrame(app);
       expectCoveredReads(await capture.read(), 2 / PHYSICAL, 0);
 
-      const commands = view3d._sceneBatch.drawLists[RenderPassBit.OPAQUE].commandList;
+      const commands = view3d._meshPipe.sceneBatch.drawLists[RenderPassBit.OPAQUE].commandList;
       expect(commands.count, 'one merged command draws every tile').toBe(1);
     });
 
@@ -480,6 +495,33 @@ for (const preference of ['webgpu', 'webgl'] as const) {
       expect(joining._storeIndex, 'the new mesh reuses the store row').toBe(row);
       expect(largest(await capture.read())).toBeLessThan(1e-4);
       leaving.destroy();
+    });
+
+    it("reads the camera's motion alone on grass, whatever its material does to modelMatrix", async () => {
+      const capture = new VelocityCapture();
+      const grass = new GrassPipe({
+        material: new FlatMaterial({ doubleSided: true, extraBits: [liftBit] }),
+        size: 8,
+        density: 4,
+        bladeHeight: 4,
+        bladeWidth: 1,
+        thinDistance: Infinity,
+        wind: { direction: [1, 0, 0], strength: 0 },
+      });
+      await setup('grass', [capture], SIZE, SIZE, [grass]);
+      view3d.camera.useOrthographic(10, 0.1, 100);
+      view3d.camera.position.set(0, 0, 10);
+
+      await renderFrame(app);
+      expectCoveredReads(await capture.read(), 0, 0);
+
+      view3d.camera.position.set(-2 * WORLD_PER_PIXEL, 4 * WORLD_PER_PIXEL, 10);
+      await renderFrame(app);
+      expectCoveredReads(await capture.read(), 2 / PHYSICAL, 4 / PHYSICAL);
+
+      view3d.destroy(true);
+      grass.material.destroy();
+      grass.destroy();
     });
 
     it('reads UV across the view, not across the pooled texture, on a view of no power-of-two size', async () => {
@@ -715,7 +757,7 @@ for (const preference of ['webgpu', 'webgl'] as const) {
       await renderFrame(app);
 
       expect(view3d._graph.sceneOutputs).toEqual([]);
-      expect(view3d._sceneBatch.storeBuffer.previous, "no copy of last frame's transforms").toBeNull();
+      expect(view3d._meshPipe.sceneBatch.storeBuffer.previous, "no copy of last frame's transforms").toBeNull();
       expect(view3d._graph.sceneColor, 'the view still draws straight to the screen').toBe(view3d._graph.defaultColor);
       expect(view3d.passByBit[RenderPassBit.OPAQUE].outputLocations).toEqual(['color']);
       expect(materialShaderOutputs(app, wall)).toBe(0b1);
@@ -726,7 +768,7 @@ for (const preference of ['webgpu', 'webgl'] as const) {
       await capture.read();
 
       expect(view3d._graph.sceneOutputs, 'the graph attaches what the capture requires').toEqual([velocityOutput]);
-      const previous = view3d._sceneBatch.storeBuffer.previous!;
+      const previous = view3d._meshPipe.sceneBatch.storeBuffer.previous!;
       expect(previous, "the scene keeps last frame's transforms").not.toBeNull();
       expect(gpuCopies(app, previous)).toBe(1);
       expect(view3d._graph.sceneColor, 'requiring velocity composites').not.toBe(view3d._graph.defaultColor);
@@ -736,7 +778,7 @@ for (const preference of ['webgpu', 'webgl'] as const) {
       capture.enabled = false;
       await renderFrame(app);
 
-      expect(view3d._sceneBatch.storeBuffer.previous).toBeNull();
+      expect(view3d._meshPipe.sceneBatch.storeBuffer.previous).toBeNull();
       expect(gpuCopies(app, previous), "the copy's GPU memory is freed").toBe(0);
       expect(view3d.passByBit[RenderPassBit.OPAQUE].outputLocations).toEqual(['color']);
       expect(view3d._graph.sceneColor).toBe(view3d._graph.defaultColor);
@@ -752,7 +794,7 @@ for (const preference of ['webgpu', 'webgl'] as const) {
       view3d.root.addChild(square);
       await renderFrame(app);
       await capture.read();
-      const previous = view3d._sceneBatch.storeBuffer.previous!;
+      const previous = view3d._meshPipe.sceneBatch.storeBuffer.previous!;
       expect(gpuCopies(app, previous)).toBe(1);
 
       view3d.unload();

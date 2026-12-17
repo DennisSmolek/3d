@@ -1,13 +1,15 @@
 import { Buffer, BufferUsage, Geometry, NOOP } from 'pixi.js';
 import type { Attribute, Topology, TypedArray } from 'pixi.js';
 
-import type { GeometryDataStoreBuffer } from '../core/buffers/GeometryDataStoreBuffer';
-import type { MorphStoreBuffer } from '../core/buffers/MorphStoreBuffer';
+import type { ShaderBit } from '../core/shader/ShaderBit';
 import { Box } from '../math/shapes/Box';
 import { Sphere } from '../math/shapes/Sphere';
+import type { GeometryDataStoreBuffer } from '../pipes/mesh/stores/GeometryDataStoreBuffer';
+import type { MorphStoreBuffer } from '../pipes/mesh/stores/MorphStoreBuffer';
 import type { Mesh3D } from '../scene/Mesh3D';
 import { UnstableList } from '../utils/UnstableList';
 import type { GeometryAllocation } from './GeometryAtlas';
+import { TriangleBvh } from './TriangleBvh';
 import {
   computeBoundsFromPositions,
   createIndexBuffer,
@@ -17,6 +19,8 @@ import {
   vertexCountFromAttributes,
 } from './utils/Geometry3DUtils';
 import type { IntegerFormat } from './utils/Geometry3DUtils';
+
+const NO_EXTRA_BITS: readonly ShaderBit[] = Object.freeze([]);
 
 /**
  * Options for {@link Geometry3D}
@@ -59,6 +63,19 @@ export interface Geometry3DOptions {
    * ```
    */
   uvs?: Float32Array | Attribute;
+  /**
+   * A second set of texture coordinates, read as `aUV1`, two floats per vertex
+   *
+   * A material samples it for the textures paired with set 1 (see {@link TextureWithUvSet}). The glTF
+   * loader fills it from `TEXCOORD_1`, where exporters put lightmap and baked occlusion UVs. Integer
+   * coordinates need a normalized format such as `unorm16x2`, not `uint16x2`, as
+   * {@link BaseMaterial3D#uvTransform} doesn't scale this set.
+   * @example
+   * ```ts
+   * const geometry = new Geometry3D({ positions, uvs, uvs1: lightmapUvs });
+   * ```
+   */
+  uvs1?: Float32Array | Attribute;
   /**
    * Vertex normals, three floats per vertex
    *
@@ -224,7 +241,7 @@ export interface Geometry3DOptions {
    * A prebuilt attribute map, keyed by shader attribute name
    *
    * Use it to supply your own buffers or interleaved layout. The names the other options fill are
-   * `aPosition`, `aUV`, `aNormal`, `aTangent`, `aJoints`, `aWeights`, `aColor` and `aColor1`.
+   * `aPosition`, `aUV`, `aUV1`, `aNormal`, `aTangent`, `aJoints`, `aWeights`, `aColor` and `aColor1`.
    *
    * With a map, the per-attribute options build nothing, so pass `bounds3D` too: a geometry with
    * empty bounds is never culled, and picking never hits it.
@@ -254,6 +271,28 @@ export interface Geometry3DOptions {
    * ```
    */
   dynamic?: boolean;
+  /**
+   * Shader bits the geometry carries, fixed at construction, which every material that draws it adds
+   * to its shader
+   *
+   * Use one for a vertex step the geometry's data needs, such as turning a ribbon to the camera or
+   * swaying grass, so any material draws the geometry right, shadow and outline included. Give each
+   * bit `level: 'shape'`, code only in vertex slots and `header`, and no `material` bindings or
+   * `textures`, since those belong to a material. Pass a `bounds3D` that holds every place the bits
+   * move a vertex to.
+   * @example
+   * ```ts
+   * const swayBit: ShaderBit = {
+   *   name: 'grassSway',
+   *   level: 'shape',
+   *   gpu: { vertex: { beforeTransform: 'position.x += sin(global.uTime + position.z) * 0.1 * position.y;' } },
+   *   gl: { vertex: { beforeTransform: 'position.x += sin(uTime + position.z) * 0.1 * position.y;' } },
+   * };
+   * const grass = new Geometry3D({ positions, normals, indices, extraBits: [swayBit] });
+   * ```
+   * @advanced
+   */
+  extraBits?: readonly ShaderBit[];
   /**
    * Morph targets (blend shapes), each a set of per-vertex offsets from `positions`
    *
@@ -294,6 +333,26 @@ export interface Geometry3DOptions {
      */
     normals?: Float32Array;
   }[];
+}
+
+/**
+ * Something that draws a geometry and hears when its GPU data goes, such as a pipe of your own
+ *
+ * Join the geometry's {@link Geometry3D#users | users} with `geometry.users.add(this)` when you start drawing it,
+ * such as in your pipe's `init`, and leave with `geometry.users.delete(this)` when you stop, such as in its `unload`.
+ * One object can join as many geometries as it draws.
+ * @category geometry
+ * @advanced
+ */
+export interface GeometryUser {
+  /**
+   * Called when {@link Geometry3D#unload | unload} frees the geometry's GPU data. It runs only for a geometry the mesh
+   * pipe packed into its shared buffers, which gives up its place there, or a
+   * {@link Geometry3DOptions#dynamic | dynamic} one, which frees its own buffers. Drop what you kept from those
+   * buffers, such as offsets or a recorded draw, and build it again on your next draw.
+   * @param {Geometry3D} geometry - The geometry whose GPU data was freed.
+   */
+  onGeometryChanged(geometry: Geometry3D): void;
 }
 
 /**
@@ -417,10 +476,22 @@ export class Geometry3D extends Geometry {
   public _atlasVacated = false;
 
   /**
-   * The meshes in a scene that draw this geometry; batch slots aren't listed
+   * The pipes of your own that draw this geometry and hear when its GPU data goes; see {@link GeometryUser}
+   *
+   * A pipe joins with `geometry.users.add(this)` when it starts drawing the geometry, such as in its `init`, and
+   * leaves with `geometry.users.delete(this)` when it stops. The view's own meshes aren't in it.
+   * @advanced
+   */
+  public readonly users = new Set<GeometryUser>();
+
+  /**
+   * The meshes drawing this geometry, which hear its GPU data go as `users` do; the mesh pipe keeps them apart from
+   * `users` only for speed. A mesh keeps its place here in `_geometryMeshIndex`, so it joins and leaves without a
+   * search. One index field is enough because a mesh has one geometry. Other pipes join `users`, and batch slots
+   * aren't listed.
    * @internal
    */
-  public readonly _meshes = new UnstableList<Mesh3D>('_geometryMeshIndex');
+  public readonly _meshUsers = new UnstableList<Mesh3D>('_geometryMeshIndex');
 
   /**
    * Row in the renderer's `GeometryDataStoreBuffer`; -1 until the store assigns one
@@ -446,6 +517,12 @@ export class Geometry3D extends Geometry {
    * @advanced
    */
   public readonly dynamic: boolean;
+
+  /**
+   * The shader bits every material that draws this geometry adds; see {@link Geometry3DOptions#extraBits}
+   * @advanced
+   */
+  public readonly extraBits: readonly ShaderBit[];
 
   /**
    * Count of morph targets; a mesh drawing the geometry takes one weight per target
@@ -494,6 +571,10 @@ export class Geometry3D extends Geometry {
   public _morphTargets: { positions: Float32Array; normals?: Float32Array }[] | null = null;
 
   private _attributeKey: string | null = null;
+  /** `null` until `bvh` is read; dropped by `destroy` and by a new array that an event or `set indices` reports */
+  private _bvh: TriangleBvh | null = null;
+  /** Set by `unload`, `set indices` and position or index buffer events; the refit waits for the next `bvh` read */
+  private _bvhStale = false;
   /**
    * Set before pixi's `destroy` runs `unload`, so this class's `unload` can't free buffers that
    * `destroy(false)` leaves to the geometries sharing them
@@ -528,12 +609,64 @@ export class Geometry3D extends Geometry {
   }
 
   /**
+   * A bounding volume hierarchy over the triangles as stored, before skinning and morph targets, which lets a ray
+   * skip the triangles far from it
+   *
+   * The first read builds it with {@link Geometry3D#buildBvh | buildBvh}, which gives the cost and when it's `null`.
+   * After you edit the arrays in place, {@link Geometry3D#unload | unload} or `update()` on the position buffer
+   * makes the next read refit it, as does `update()` on a {@link Geometry3DOptions#dynamic | dynamic} geometry's
+   * index buffer; updates to other vertex buffers leave it alone. New position or index arrays make the next read
+   * rebuild it, and {@link Geometry3D#buildBvh | buildBvh} replaces it after a large reshape.
+   * @example
+   * ```ts
+   * const terrain = new Geometry3D({ positions, indices });
+   * terrain.buildBvh(); // build it now, not on the first pick
+   * ```
+   * @see {@link HitVolume3DInput} For when per-triangle picking reads it.
+   * @see {@link TriangleBvh} To cast your own rays at it.
+   * @advanced
+   */
+  get bvh(): TriangleBvh | null {
+    const bvh = this._bvh;
+    if (
+      !bvh ||
+      bvh._positions !== this.attributes.aPosition?.buffer.data ||
+      bvh._indices !== (this.indexBuffer?.data ?? null)
+    ) {
+      return this.buildBvh();
+    }
+    if (this._bvhStale) {
+      this._bvhStale = false;
+      bvh.update();
+    }
+    return bvh;
+  }
+
+  /**
+   * Builds a new {@link Geometry3D#bvh | bvh} now and caches it, replacing any cached one
+   *
+   * A build takes about 20 to 40 ms per 100,000 triangles on a laptop. Call it while loading to keep the build off
+   * the first pick, or after a large deformation, which leaves a refitted hierarchy correct but slower.
+   * @returns The new hierarchy, or `null` unless the geometry is a triangle list with `Float32Array` positions.
+   * @advanced
+   */
+  public buildBvh(): TriangleBvh | null {
+    const positions = this.attributes.aPosition?.buffer.data;
+    this._bvhStale = false;
+    this._bvh =
+      this.topology === 'triangle-list' && positions instanceof Float32Array
+        ? new TriangleBvh(positions, this.indexBuffer ? this.indices : null)
+        : null;
+    return this._bvh;
+  }
+
+  /**
    * Creates a new `Geometry3D`
    * @param options - See {@link Geometry3DOptions} for available options
    */
   constructor(options: Geometry3DOptions) {
     options = { ...Geometry3D.defaultOptions, ...options };
-    const { positions, uvs, normals, tangents, joints, weights, colors, colors1 } = options;
+    const { positions, uvs, uvs1, normals, tangents, joints, weights, colors, colors1 } = options;
 
     const shrinkToFit = options.shrinkBuffersToFit;
 
@@ -571,6 +704,7 @@ export class Geometry3D extends Geometry {
 
       addAttribute(positions, 'aPosition', 3);
       addAttribute(uvs, 'aUV', 2);
+      addAttribute(uvs1, 'aUV1', 2);
       addAttribute(normals, 'aNormal', 3, 'norm', options.quantizeNormals ?? true);
       addAttribute(tangents, 'aTangent', 4, 'norm', options.quantizeTangents ?? true);
       addAttribute(joints, 'aJoints', 4, 'int');
@@ -592,7 +726,15 @@ export class Geometry3D extends Geometry {
     this._morphTargets = options.morphTargets ?? null;
     this.morphTargetCount = options.morphTargets?.length ?? 0;
     this.hasMorphNormals = this.morphTargetCount > 0 && options.morphTargets!.every((target) => !!target.normals);
+    this.extraBits = options.extraBits ?? NO_EXTRA_BITS;
+
     this.dynamic = options.dynamic ?? false;
+    if (this.dynamic && this.indexBuffer) {
+      // oxlint-disable-next-line typescript/unbound-method -- the emitter calls it with this context, and pixi's destroy removes it by both
+      this.indexBuffer.on('update', this.onBufferUpdate, this);
+      // oxlint-disable-next-line typescript/unbound-method -- the emitter calls it with this context, and pixi's destroy removes it by both
+      this.indexBuffer.on('change', this.onBufferUpdate, this);
+    }
 
     if (options.bounds3D) {
       this.bounds3D = options.bounds3D;
@@ -607,6 +749,21 @@ export class Geometry3D extends Geometry {
     }
 
     this.boundsSphere = new Sphere().setFromBox(this.bounds3D);
+  }
+
+  /**
+   * A position or index buffer event with the array `bvh` was built over marks it for a refit; one with a new array
+   * drops it now, so the old array isn't kept alive. Pixi calls this for attribute buffers only, so the constructor
+   * adds dynamic index buffers
+   * @internal
+   */
+  protected override onBufferUpdate(buffer?: Buffer): void {
+    const bvh = this._bvh;
+    if (bvh && buffer && (buffer === this.attributes.aPosition?.buffer || buffer === this.indexBuffer)) {
+      if (buffer.data === bvh._positions || buffer.data === bvh._indices) this._bvhStale = true;
+      else this._bvh = null;
+    }
+    super.onBufferUpdate();
   }
 
   /**
@@ -632,8 +789,11 @@ export class Geometry3D extends Geometry {
     this._morphStore?.freeDeltas(this);
 
     super.unload();
+    this._bvh = null;
     // oxlint-disable-next-line pixijs-3d/destroy-release -- a mesh still using the destroyed geometry removes itself from this list when it detaches or swaps geometry, and clear() resets its index so that remove is a no-op
-    this._meshes.clear();
+    this._meshUsers.clear();
+    // oxlint-disable-next-line pixijs-3d/destroy-release -- clear() keeps the set: a pipe still drawing the destroyed geometry calls users.delete in its own unload, which then does nothing
+    this.users.clear();
     this._destroyed = true;
 
     super.destroy(destroyBuffers);
@@ -665,11 +825,13 @@ export class Geometry3D extends Geometry {
     for (let i = 0; i < buffers.length; i++) buffers[i].unload();
 
     super.unload();
+    this._bvhStale = true;
 
     if (allocation === null && !this.dynamic) return;
 
-    const meshes = this._meshes.items;
+    const meshes = this._meshUsers.items;
     for (let i = 0; i < meshes.length; i++) meshes[i]._markBatchDirty();
+    for (const user of this.users) user.onGeometryChanged(this);
   }
 
   /**
@@ -781,5 +943,7 @@ export class Geometry3D extends Geometry {
    */
   set indices(value: Uint32Array | Uint16Array) {
     this.indexBuffer.data = value;
+    if (this._bvh?._indices === value) this._bvhStale = true;
+    else this._bvh = null;
   }
 }
